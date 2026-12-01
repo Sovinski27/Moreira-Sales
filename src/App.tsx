@@ -89,6 +89,7 @@ export const App: React.FC = () => {
     if (isModoClienteDireto() || isModoOnlineDireto() || isModoGarcomDireto()) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === 'F1') {
         e.preventDefault();
         setCurrentTab('caixa');
@@ -108,11 +109,7 @@ export const App: React.FC = () => {
   // 1. LINK EXCLUSIVO DA COMANDA ONLINE (USUÁRIOS ACESSANDO DE CASA)
   // =========================================================================
   if (isModoOnlineDireto()) {
-    return (
-      <LoyaltyProvider>
-        <ComandaOnlinePage isStandalone />
-      </LoyaltyProvider>
-    );
+    return <ComandaOnlinePage isStandalone />;
   }
 
   // =========================================================================
@@ -120,22 +117,14 @@ export const App: React.FC = () => {
   // =========================================================================
   // Nenhuma navegação operacional (caixa, cozinha ou painel dono) é exposta.
   if (isModoGarcomDireto()) {
-    return (
-      <LoyaltyProvider>
-        <GarcomPage isStandalone />
-      </LoyaltyProvider>
-    );
+    return <GarcomPage isStandalone />;
   }
 
   // =========================================================================
   // 3. LINK EXCLUSIVO E 100% ISOLADO DO CARDÁPIO DIGITAL (CLIENTES DAS MESAS)
   // =========================================================================
   if (isModoClienteDireto()) {
-    return (
-      <LoyaltyProvider>
-        <CardapioDigitalPage isStandalone />
-      </LoyaltyProvider>
-    );
+    return <CardapioDigitalPage isStandalone />;
   }
 
   // =========================================================================
@@ -143,14 +132,12 @@ export const App: React.FC = () => {
   // =========================================================================
   if (isModoCozinhaDireto() && currentTab === 'cozinha') {
     return (
-      <LoyaltyProvider>
-        <div className="min-h-screen flex flex-col justify-between bg-stone-100">
-          <div className="flex-1">
-            <CozinhaPage />
-          </div>
-          <Footer />
+      <div className="min-h-screen flex flex-col justify-between bg-stone-100">
+        <div className="flex-1">
+          <CozinhaPage />
         </div>
-      </LoyaltyProvider>
+        <Footer />
+      </div>
     );
   }
 

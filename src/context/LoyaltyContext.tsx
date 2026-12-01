@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { 
   Cliente, 
   Compra, 
@@ -78,21 +78,25 @@ export const LoyaltyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   });
   const [loading, setLoading] = useState(false);
+  const carregandoRef = useRef(false);
 
   const carregarTudo = useCallback(async (silent = false) => {
+    if (carregandoRef.current) return;
+    carregandoRef.current = true;
     try {
       if (!silent) setLoading(true);
-      const [cList, cmpList, cfg] = await Promise.all([
+      const [cList, cfg] = await Promise.all([
         fetchClientes(),
-        fetchCompras(),
         fetchConfiguracao()
       ]);
+      const cmpList = await fetchCompras(cList);
       setClientes(cList);
       setCompras(cmpList);
       setConfig(cfg);
     } catch (err) {
       console.error('Erro ao carregar dados:', err);
     } finally {
+      carregandoRef.current = false;
       if (!silent) setLoading(false);
     }
   }, []);
@@ -119,12 +123,12 @@ export const LoyaltyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     window.addEventListener('storage', handleSync);
     document.addEventListener('visibilitychange', handleVisibility);
 
-    // Sincronização periódica leve (10s) enquanto a aba estiver visível para conversar entre dispositivos (Caixa -> Admin/BI)
+    // Fallback periódico suave (60s) enquanto a aba estiver visível — Realtime e eventos locais já atualizam instantaneamente
     const pollInterval = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         carregarTudo(true);
       }
-    }, 10000);
+    }, 60000);
 
     // Supabase Realtime para atualização instantânea entre dispositivos
     let realtimeChannel: any = null;

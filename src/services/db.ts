@@ -247,23 +247,13 @@ export async function fetchClientes(): Promise<Cliente[]> {
     clientesList = getLocal<Cliente[]>(STORAGE_KEYS.CLIENTES, INITIAL_CLIENTES);
   }
 
-  // Correlacionar com compras e pedidos de cozinha para garantir cálculo real de visitas
+  // Correlacionar com compras reais registradas para garantir cálculo fiel de visitas (sem inflar com rodadas/pedidos cancelados)
   try {
     const compras = getLocal<Compra[]>(STORAGE_KEYS.COMPRAS, INITIAL_COMPRAS);
-    const pedidos = getLocal<PedidoCozinha[]>('panificadora_pedidos_cozinha', []);
 
     clientesList = clientesList.map(c => {
-      const cNome = c.nome ? c.nome.trim().toLowerCase() : '';
-      const cTel = c.whatsapp ? cleanPhone(c.whatsapp) : '';
-
       const countCompras = compras.filter(cp => cp.cliente_id === c.id).length;
-      const countPedidos = pedidos.filter(p => 
-        (p.cliente_id && p.cliente_id === c.id) ||
-        (cNome && p.cliente_nome && p.cliente_nome.trim().toLowerCase() === cNome) ||
-        (cTel && p.cliente_telefone && cleanPhone(p.cliente_telefone) === cTel)
-      ).length;
-
-      const totalReal = Math.max(c.total_compras_historico || 0, countCompras, countPedidos);
+      const totalReal = Math.max(c.total_compras_historico || 0, countCompras);
 
       return {
         ...c,
@@ -284,13 +274,18 @@ function extrairFormaPagamentoDetalhes(detalhes?: string | null): string | undef
   return undefined;
 }
 
-export async function fetchCompras(): Promise<Compra[]> {
+let fetchComprasInFlight: Promise<Compra[]> | null = null;
+
+export async function fetchCompras(clientesPrecarregados?: Cliente[]): Promise<Compra[]> {
+  if (fetchComprasInFlight) return fetchComprasInFlight;
+
+  const exec = async (): Promise<Compra[]> => {
   const localCompras = getLocal<Compra[]>(STORAGE_KEYS.COMPRAS, INITIAL_COMPRAS);
   let remoteCompras: Compra[] = [];
 
   if (isSupabaseConfigured && supabase) {
     try {
-      const [comprasRes, notasRes, clientesRes] = await Promise.all([
+      const queries: [PromiseLike<any>, PromiseLike<any>, PromiseLike<any> | null] = [
         supabase
           .from('compras')
           .select('*')
@@ -301,9 +296,15 @@ export async function fetchCompras(): Promise<Compra[]> {
           .select('id,compra_id,valor_total,cliente_nome,cliente_whatsapp,cliente_telefone,forma_pagamento,status,data_emissao,criado_em,itens')
           .order('criado_em', { ascending: false })
           .limit(2000),
-        supabase
-          .from('clientes')
-          .select('id,nome,whatsapp')
+        clientesPrecarregados
+          ? null
+          : supabase.from('clientes').select('id,nome,whatsapp')
+      ];
+
+      const [comprasRes, notasRes, clientesRes] = await Promise.all([
+        queries[0],
+        queries[1],
+        queries[2] ?? Promise.resolve({ data: clientesPrecarregados, error: null })
       ]);
 
       if (!comprasRes.error && Array.isArray(comprasRes.data)) {
@@ -398,6 +399,12 @@ export async function fetchCompras(): Promise<Compra[]> {
     }
   }
   return localCompras;
+  };
+
+  fetchComprasInFlight = exec().finally(() => {
+    fetchComprasInFlight = null;
+  });
+  return fetchComprasInFlight;
 }
 
 export async function createCliente(nome: string, whatsapp: string, data_nascimento?: string | null, email?: string | null, notas?: string | null): Promise<Cliente> {
@@ -609,15 +616,26 @@ export async function registerCompra(
 
     const produtosDb = getLocal<Produto[]>(STORAGE_KEYS.PRODUTOS, INITIAL_PRODUTOS);
     let produtosUpdated = false;
+    const qtdPorProduto = new Map<string, number>();
+    for (const item of carrinho) {
+      if (item?.produto?.id) {
+        qtdPorProduto.set(item.produto.id, (qtdPorProduto.get(item.produto.id) || 0) + (Number(item.quantidade) || 0));
+      }
+    }
     const newProdutos = produtosDb.map(p => {
-      const itemCaixa = carrinho.find(i => i.produto.id === p.id);
-      if (itemCaixa && p.controlar_estoque && p.estoque_atual !== undefined) {
+      const qtdVendida = qtdPorProduto.get(p.id) || 0;
+      if (qtdVendida > 0 && p.controlar_estoque && p.estoque_atual !== undefined) {
         produtosUpdated = true;
-        return { ...p, estoque_atual: p.estoque_atual - itemCaixa.quantidade };
+        return { ...p, estoque_atual: Math.max(0, Number((p.estoque_atual - qtdVendida).toFixed(4))) };
       }
       return p;
     });
-    if (produtosUpdated) setLocal(STORAGE_KEYS.PRODUTOS, newProdutos);
+    if (produtosUpdated) {
+      setLocal(STORAGE_KEYS.PRODUTOS, newProdutos);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('produtos_atualizados'));
+      }
+    }
   }
 
   const newCompra: Compra = {
@@ -637,9 +655,11 @@ export async function registerCompra(
   setLocal(STORAGE_KEYS.COMPRAS, updatedCompras);
 
   const clientes = getLocal<Cliente[]>(STORAGE_KEYS.CLIENTES, INITIAL_CLIENTES);
+  let clienteEncontradoLocal = false;
   let novoTotalCli = 1;
   const updatedClientes = clientes.map((c) => {
     if (c.id === clienteId) {
+      clienteEncontradoLocal = true;
       novoTotalCli = (c.total_compras_historico || 0) + 1;
       return { ...c, total_compras_historico: novoTotalCli };
     }
@@ -690,9 +710,19 @@ export async function registerCompra(
       }
 
       if (isUuid(targetClienteId)) {
+        let totalParaAtualizar = novoTotalCli;
+        if (!clienteEncontradoLocal || targetClienteId !== clienteId) {
+          const { data: cliRemoto } = await supabase
+            .from('clientes')
+            .select('total_compras_historico')
+            .eq('id', targetClienteId)
+            .single();
+          const atualRemoto = Number(cliRemoto?.total_compras_historico) || 0;
+          totalParaAtualizar = atualRemoto + 1;
+        }
         await supabase
           .from('clientes')
-          .update({ total_compras_historico: novoTotalCli })
+          .update({ total_compras_historico: totalParaAtualizar })
           .eq('id', targetClienteId);
       }
     } catch (e) {
@@ -1117,6 +1147,10 @@ export async function saveProduto(produto: Omit<Produto, 'id'> & { id?: string }
     : (produto.custo !== undefined ? Number(produto.custo) : 0);
 
   const unidadeDefinida = produto.unidade_venda || obterUnidadeVendaPadrao(produto.nome) || 'unidade';
+  const idsNotaLocais = getLocal<string[]>(STORAGE_KEYS.PRODUTOS_COM_NOTA, []);
+  const emitirNotaResolvido = produto.emitir_nota_fiscal !== undefined
+    ? Boolean(produto.emitir_nota_fiscal)
+    : idsNotaLocais.includes(prodId);
 
   const newProduto: Produto = {
     ...produto,
@@ -1125,7 +1159,7 @@ export async function saveProduto(produto: Omit<Produto, 'id'> & { id?: string }
     categoria_id: catId || produto.categoria_id,
     custo: custoCalculado,
     unidade_venda: unidadeDefinida,
-    emitir_nota_fiscal: Boolean(produto.emitir_nota_fiscal)
+    emitir_nota_fiscal: emitirNotaResolvido
   };
 
   // 1. Salvar na nuvem do Supabase com colunas compatíveis com o banco (UUID e colunas existentes)
@@ -1423,7 +1457,20 @@ function consolidarMesasPorNumero(mesasBrutas: MesaAberta[]): {
   return { consolidadas, gruposComDuplicatas };
 }
 
+// UUID determinístico por número de mesa para impedir criação de linhas duplicadas em acessos concorrentes
+function mesaUuidDeterministico(numMesa: number): string {
+  const n = Math.max(1, Math.floor(Math.abs(numMesa) || 1));
+  return `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+}
+
+let fetchMesasInFlight: Promise<MesaAberta[]> | null = null;
+
 export async function fetchMesasAbertas(options?: { skipKitchenSync?: boolean }): Promise<MesaAberta[]> {
+  if (!options?.skipKitchenSync && fetchMesasInFlight) {
+    return fetchMesasInFlight;
+  }
+
+  const exec = async (): Promise<MesaAberta[]> => {
   limparGuardMesasLiberadas();
 
   let mesasBrutas: MesaAberta[] = [];
@@ -1484,11 +1531,10 @@ export async function fetchMesasAbertas(options?: { skipKitchenSync?: boolean })
   }
 
   // Sincronização inteligente com pedidos ativos da cozinha (KDS):
-  // Apenas recria mesa se NÃO houver registro em mesas_abertas para aquele mesa_numero e não estiver em liberação recente.
+  // Busca apenas pedidos ativos (reduz egress) e respeita janela de 5s para não competir com criarPedidoCardapio.
   if (!options?.skipKitchenSync) {
     try {
-      const pedidos = await fetchPedidosCozinha();
-      const pedidosAtivos = pedidos.filter(
+      const pedidosAtivos = (await fetchPedidosCozinha({ apenasAtivos: true })).filter(
         p =>
           (p.status === 'pendente' || p.status === 'preparando' || p.status === 'pronto') &&
           !mesasRecemLiberadas.has(Number(p.mesa_numero))
@@ -1501,6 +1547,7 @@ export async function fetchMesasAbertas(options?: { skipKitchenSync?: boolean })
         ativosPorMesa.set(ped.mesa_numero, list);
       }
 
+      const agoraMs = Date.now();
       for (const [numMesa, pedsMesa] of ativosPorMesa.entries()) {
         const mesaExistente = mesas.find(m => m.mesa_numero === numMesa);
         const pedMaisRecente = pedsMesa[0];
@@ -1508,6 +1555,7 @@ export async function fetchMesasAbertas(options?: { skipKitchenSync?: boolean })
         const garcomIdPed = pedMaisRecente.garcom_id || pedMaisRecente.itens?.[0]?.garcom_id;
 
         if (!mesaExistente) {
+          const criadoMs = pedMaisRecente.criado_em ? new Date(pedMaisRecente.criado_em).getTime() : 0;
           const itensCombinados = deduplicarItensPorTempId(
             pedsMesa.flatMap(p => p.itens || [])
           );
@@ -1517,7 +1565,7 @@ export async function fetchMesasAbertas(options?: { skipKitchenSync?: boolean })
           );
 
           const novaMesa: MesaAberta = {
-            id: generateUuid(),
+            id: mesaUuidDeterministico(numMesa),
             mesa_id: `mesa-${numMesa}`,
             mesa_numero: numMesa,
             cliente_nome: pedMaisRecente.cliente_nome || `Mesa ${numMesa}`,
@@ -1534,9 +1582,10 @@ export async function fetchMesasAbertas(options?: { skipKitchenSync?: boolean })
           };
           mesas.push(novaMesa);
 
-          if (!syncMesasInFlight.has(numMesa)) {
+          // Só persiste automaticamente se o pedido já tiver mais de 5s (evita race condition com criarPedidoCardapio)
+          if (agoraMs - criadoMs > 5000 && !syncMesasInFlight.has(numMesa)) {
             syncMesasInFlight.add(numMesa);
-            saveMesaAberta(novaMesa).finally(() => syncMesasInFlight.delete(numMesa));
+            saveMesaAberta(novaMesa, { mergeExisting: true }).finally(() => syncMesasInFlight.delete(numMesa));
           }
         } else if (garcomNomePed && !mesaExistente.garcom_nome) {
           mesaExistente.garcom_nome = garcomNomePed;
@@ -1550,24 +1599,38 @@ export async function fetchMesasAbertas(options?: { skipKitchenSync?: boolean })
 
   setLocal(STORAGE_KEYS.MESAS_ABERTAS, mesas);
   return mesas;
+  };
+
+  if (!options?.skipKitchenSync) {
+    fetchMesasInFlight = exec().finally(() => {
+      fetchMesasInFlight = null;
+    });
+    return fetchMesasInFlight;
+  }
+  return exec();
 }
 
-export async function saveMesaAberta(mesa: any): Promise<MesaAberta> {
+export async function saveMesaAberta(mesa: any, options?: { mergeExisting?: boolean }): Promise<MesaAberta> {
   const numMesa = typeof mesa.mesa_numero === 'number' ? mesa.mesa_numero : parseInt(mesa.mesa_numero, 10) || 1;
   mesasRecemLiberadas.delete(numMesa);
 
-  let mesaId = (mesa.id && isUuid(mesa.id)) ? mesa.id : generateUuid();
+  let mesaId = (mesa.id && isUuid(mesa.id)) ? mesa.id : mesaUuidDeterministico(numMesa);
   let duplicateIdsToDelete: string[] = [];
+  let existentesRemotas: MesaAberta[] = [];
 
   // Verificar se já existe linha para este mesa_numero no Supabase para evitar linhas duplicadas
+  // e permitir mesclagem segura quando múltiplos garçons lançam na mesma comanda ao mesmo tempo
   if (isSupabaseConfigured && supabase) {
     try {
       const { data: existentes } = await supabase
         .from('mesas_abertas')
-        .select('id')
+        .select(options?.mergeExisting ? '*' : 'id')
         .eq('mesa_numero', numMesa);
 
       if (existentes && existentes.length > 0) {
+        if (options?.mergeExisting) {
+          existentesRemotas = existentes as MesaAberta[];
+        }
         const jaTemId = existentes.find((r: any) => r.id === mesaId);
         mesaId = jaTemId ? mesaId : existentes[0].id;
         duplicateIdsToDelete = existentes
@@ -1584,8 +1647,43 @@ export async function saveMesaAberta(mesa: any): Promise<MesaAberta> {
     ? mesa.carrinho
     : (Array.isArray(mesa.itens) ? mesa.itens : []);
 
+  let itensParaConsolidar: any[] = fonteBruta;
+
+  // Em modo mergeExisting (lançamento de novos itens na comanda), mesclar com itens já existentes
+  // na nuvem ou localmente sem sobrescrever lançamentos simultâneos de outro garçom
+  if (options?.mergeExisting) {
+    const baseExistentes = existentesRemotas.length > 0
+      ? existentesRemotas
+      : getLocal<MesaAberta[]>(STORAGE_KEYS.MESAS_ABERTAS, []).filter(m => Number(m.mesa_numero) === numMesa);
+
+    if (baseExistentes.length > 0) {
+      const itensAnteriores = baseExistentes.flatMap(m =>
+        (Array.isArray(m.carrinho) && m.carrinho.length > 0)
+          ? m.carrinho
+          : (Array.isArray(m.itens) ? m.itens : [])
+      );
+      itensParaConsolidar = [...itensAnteriores, ...fonteBruta];
+      const primeiraBase = baseExistentes[0];
+      if (isNomeGenericoMesa(mesa.cliente_nome) && !isNomeGenericoMesa(primeiraBase.cliente_nome)) {
+        mesa = { ...mesa, cliente_nome: primeiraBase.cliente_nome };
+      }
+      if (!mesa.cliente_telefone && primeiraBase.cliente_telefone) {
+        mesa = { ...mesa, cliente_telefone: primeiraBase.cliente_telefone };
+      }
+      if (!mesa.cliente_id && primeiraBase.cliente_id) {
+        mesa = { ...mesa, cliente_id: primeiraBase.cliente_id };
+      }
+      if (!mesa.garcom_nome && primeiraBase.garcom_nome) {
+        mesa = { ...mesa, garcom_nome: primeiraBase.garcom_nome, garcom_id: primeiraBase.garcom_id };
+      }
+      if (primeiraBase.criado_em) {
+        mesa = { ...mesa, criado_em: primeiraBase.criado_em, aberto_em: primeiraBase.aberto_em || primeiraBase.criado_em };
+      }
+    }
+  }
+
   const carrinhoLimpo: ItemCarrinho[] = deduplicarItensPorTempId<ItemCarrinho>(
-    fonteBruta.map((it: any, idx: number) => converterParaItemCarrinho(it, idx))
+    itensParaConsolidar.map((it: any, idx: number) => converterParaItemCarrinho(it, idx))
   );
 
   const itensComMeta = carrinhoLimpo.map((c, idx) => converterParaItemMeta(c, idx, mesa));
@@ -1771,30 +1869,87 @@ export async function deleteMesaAberta(id: string, mesaNumero?: number): Promise
 }
 
 // --- PEDIDOS DA COZINHA (KDS) ---
-export async function fetchPedidosCozinha(): Promise<PedidoCozinha[]> {
-  if (isSupabaseConfigured && supabase) {
-    try {
-      const { data, error } = await supabase
-        .from('pedidos_cozinha')
-        .select('*')
-        .order('criado_em', { ascending: false });
-      if (!error && data) {
-        const mapped = (data as PedidoCozinha[]).map(p => {
-          const itemGarcom = (p.itens || []).find(i => i.garcom_nome);
-          return {
-            ...p,
-            garcom_nome: p.garcom_nome || itemGarcom?.garcom_nome,
-            garcom_id: p.garcom_id || itemGarcom?.garcom_id
-          };
-        });
-        setLocal(STORAGE_KEYS.PEDIDOS_COZINHA, mapped);
-        return mapped;
+const fetchPedidosInFlight = new Map<string, Promise<PedidoCozinha[]>>();
+
+export async function fetchPedidosCozinha(options?: {
+  apenasAtivos?: boolean;
+  mesaNumero?: number;
+  limit?: number;
+}): Promise<PedidoCozinha[]> {
+  const cacheKey = `${options?.apenasAtivos ? 'ativos' : 'all'}:${options?.mesaNumero ?? 'any'}:${options?.limit ?? 'def'}`;
+  const inFlight = fetchPedidosInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const exec = async (): Promise<PedidoCozinha[]> => {
+    const limite = options?.limit || (options?.apenasAtivos ? 100 : options?.mesaNumero ? 50 : 150);
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        let query = supabase
+          .from('pedidos_cozinha')
+          .select('*')
+          .order('criado_em', { ascending: false })
+          .limit(limite);
+
+        if (options?.apenasAtivos) {
+          query = query.in('status', ['pendente', 'preparando', 'pronto']);
+        }
+        if (options?.mesaNumero !== undefined) {
+          query = query.eq('mesa_numero', options.mesaNumero);
+        }
+
+        const { data, error } = await query;
+        if (!error && data) {
+          const mapped = (data as PedidoCozinha[]).map(p => {
+            const itemGarcom = (p.itens || []).find(i => i.garcom_nome);
+            return {
+              ...p,
+              garcom_nome: p.garcom_nome || itemGarcom?.garcom_nome,
+              garcom_id: p.garcom_id || itemGarcom?.garcom_id
+            };
+          });
+
+          if (!options?.apenasAtivos && options?.mesaNumero === undefined) {
+            setLocal(STORAGE_KEYS.PEDIDOS_COZINHA, mapped);
+          } else {
+            // Mesclar consulta filtrada sem apagar pedidos de outras mesas/status no cache local
+            const locais = getLocal<PedidoCozinha[]>(STORAGE_KEYS.PEDIDOS_COZINHA, []);
+            const byId = new Map<string, PedidoCozinha>();
+            for (const lp of locais) {
+              const matchFiltroMesa = options?.mesaNumero === undefined || lp.mesa_numero === options.mesaNumero;
+              const matchFiltroAtivo = !options?.apenasAtivos || (lp.status === 'pendente' || lp.status === 'preparando' || lp.status === 'pronto');
+              // Se o item local pertencia ao escopo consultado e não veio do Supabase, significa que foi finalizado/removido
+              if (!(matchFiltroMesa && matchFiltroAtivo)) {
+                byId.set(lp.id, lp);
+              }
+            }
+            for (const mp of mapped) {
+              byId.set(mp.id, mp);
+            }
+            setLocal(STORAGE_KEYS.PEDIDOS_COZINHA, Array.from(byId.values()).slice(0, 200));
+          }
+          return mapped;
+        }
+      } catch (e) {
+        console.warn('Falha ao buscar pedidos da cozinha no Supabase:', e);
       }
-    } catch (e) {
-      console.warn('Falha ao buscar pedidos da cozinha no Supabase:', e);
     }
-  }
-  return getLocal<PedidoCozinha[]>(STORAGE_KEYS.PEDIDOS_COZINHA, []);
+
+    let locais = getLocal<PedidoCozinha[]>(STORAGE_KEYS.PEDIDOS_COZINHA, []);
+    if (options?.apenasAtivos) {
+      locais = locais.filter(p => p.status === 'pendente' || p.status === 'preparando' || p.status === 'pronto');
+    }
+    if (options?.mesaNumero !== undefined) {
+      locais = locais.filter(p => p.mesa_numero === options.mesaNumero);
+    }
+    return locais.slice(0, limite);
+  };
+
+  const promise = exec().finally(() => {
+    fetchPedidosInFlight.delete(cacheKey);
+  });
+  fetchPedidosInFlight.set(cacheKey, promise);
+  return promise;
 }
 
 export async function savePedidoCozinha(pedido: Partial<PedidoCozinha>): Promise<PedidoCozinha> {
@@ -1864,26 +2019,68 @@ export async function savePedidoCozinha(pedido: Partial<PedidoCozinha>): Promise
   return newPedido;
 }
 
-export async function updateStatusPedidoCozinha(id: string, status: PedidoCozinhaStatus): Promise<void> {
-  const pedidos = await fetchPedidosCozinha();
-  const pedido = pedidos.find(p => p.id === id);
-  if (!pedido) return;
-  const updated = { ...pedido, status, atualizado_em: new Date().toISOString() };
-  await savePedidoCozinha(updated);
+export async function updateStatusPedidoCozinha(
+  id: string,
+  status: PedidoCozinhaStatus,
+  extra?: { alerta_silenciado?: boolean }
+): Promise<void> {
+  const agora = new Date().toISOString();
+  const payload: Record<string, any> = { status, atualizado_em: agora };
+  if (extra?.alerta_silenciado !== undefined) {
+    payload.alerta_silenciado = extra.alerta_silenciado;
+  }
+
+  // Atualizar localmente sem baixar tabela inteira
+  const pedidosLocais = getLocal<PedidoCozinha[]>(STORAGE_KEYS.PEDIDOS_COZINHA, []);
+  const updatedLocal = pedidosLocais.map(p =>
+    p.id === id ? { ...p, ...payload } : p
+  );
+  setLocal(STORAGE_KEYS.PEDIDOS_COZINHA, updatedLocal);
+
+  if (isSupabaseConfigured && supabase && isUuid(id)) {
+    try {
+      await supabase
+        .from('pedidos_cozinha')
+        .update(payload)
+        .eq('id', id);
+    } catch (e) {
+      console.warn('Falha ao atualizar status do pedido no Supabase:', e);
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('pedidos_cozinha_atualizados'));
+  }
 }
 
 export const updatePedidoCozinhaStatus = updateStatusPedidoCozinha;
 
 export async function silenciarAlertaPedido(id: string): Promise<void> {
-  const pedidos = await fetchPedidosCozinha();
-  const pedido = pedidos.find(p => p.id === id);
-  if (!pedido) return;
-  const updated = { ...pedido, alerta_silenciado: true, atualizado_em: new Date().toISOString() };
-  await savePedidoCozinha(updated);
+  const agora = new Date().toISOString();
+  const pedidosLocais = getLocal<PedidoCozinha[]>(STORAGE_KEYS.PEDIDOS_COZINHA, []);
+  const updatedLocal = pedidosLocais.map(p =>
+    p.id === id ? { ...p, alerta_silenciado: true, atualizado_em: agora } : p
+  );
+  setLocal(STORAGE_KEYS.PEDIDOS_COZINHA, updatedLocal);
+
+  if (isSupabaseConfigured && supabase && isUuid(id)) {
+    try {
+      await supabase
+        .from('pedidos_cozinha')
+        .update({ alerta_silenciado: true, atualizado_em: agora })
+        .eq('id', id);
+    } catch (e) {
+      console.warn('Falha ao silenciar alerta do pedido no Supabase:', e);
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('pedidos_cozinha_atualizados'));
+  }
 }
 
 export async function silenciarTodosAlertas(): Promise<void> {
-  const pedidos = await fetchPedidosCozinha();
+  const pedidos = getLocal<PedidoCozinha[]>(STORAGE_KEYS.PEDIDOS_COZINHA, []);
   const updatedList = pedidos.map(p => ({ ...p, alerta_silenciado: true }));
   setLocal(STORAGE_KEYS.PEDIDOS_COZINHA, updatedList);
 
@@ -1910,11 +2107,11 @@ export async function identificarOuCadastrarCliente(
 
   let match: Cliente | undefined;
 
-  // 1. Se informou telefone (WhatsApp), busca pelo telefone primeiro
+  // 1. Se informou telefone (WhatsApp), busca pelo telefone primeiro (ignora telefones vazios ou '0')
   if (digits && digits.length >= 8) {
     match = clientes.find((c) => {
-      const cDigits = cleanPhone(c.whatsapp);
-      return cDigits === digits || (digits.length >= 8 && (cDigits.endsWith(digits) || digits.endsWith(cDigits)));
+      const cDigits = cleanPhone(c.whatsapp || '');
+      return cDigits.length >= 8 && (cDigits === digits || cDigits.endsWith(digits) || digits.endsWith(cDigits));
     });
   }
 
@@ -1924,28 +2121,12 @@ export async function identificarOuCadastrarCliente(
   }
 
   if (match) {
-    // Se o cliente já existe, correlacionar com compras e pedidos de cozinha para calcular o total REAL de visitas
-    const compras = await fetchCompras();
-    const pedidos = await fetchPedidosCozinha();
-    const countCompras = compras.filter(cp => cp.cliente_id === match!.id).length;
-    const countPedidos = pedidos.filter(p => 
-      (p.cliente_id && p.cliente_id === match!.id) ||
-      (nomeLimpo && p.cliente_nome && p.cliente_nome.trim().toLowerCase() === nomeLimpo.toLowerCase()) ||
-      (digits && p.cliente_telefone && cleanPhone(p.cliente_telefone) === digits)
-    ).length;
-
-    const totalReal = Math.max(match.total_compras_historico || 0, countCompras, countPedidos);
-
     const updates: Partial<Cliente> = {};
-    if (totalReal !== match.total_compras_historico) {
-      match.total_compras_historico = totalReal;
-      updates.total_compras_historico = totalReal;
-    }
     if (nomeLimpo && nomeLimpo.length > match.nome.length) {
       updates.nome = nomeLimpo;
       match.nome = nomeLimpo;
     }
-    if (digits && (!match.whatsapp || match.whatsapp.length < 8)) {
+    if (digits && digits.length >= 8 && (!match.whatsapp || cleanPhone(match.whatsapp).length < 8)) {
       updates.whatsapp = digits;
       match.whatsapp = digits;
     }
@@ -1976,32 +2157,16 @@ export async function criarPedidoCardapio(params: {
   garcomId?: string;
   garcomNome?: string;
 }): Promise<PedidoCozinha> {
-  const total = params.itens.reduce((acc, i) => acc + (i.subtotal || 0), 0);
-
-  const itensEnriquecidos = params.itens.map(i => ({
+  const agora = Date.now();
+  const itensEnriquecidos = params.itens.map((i, idx) => ({
     ...i,
+    id_temp: i.id_temp || `item-${agora}-${idx}-${Math.random().toString(36).substring(2, 7)}`,
     garcom_id: params.garcomId || i.garcom_id,
     garcom_nome: params.garcomNome || i.garcom_nome
   }));
 
-  // 1. Salvar o pedido para a cozinha (KDS) com alerta ativo (alerta_silenciado: false)
-  const pedido = await savePedidoCozinha({
-    mesa_numero: params.mesaNumero,
-    cliente_id: params.clienteId,
-    cliente_nome: params.clienteNome,
-    cliente_telefone: params.clienteTelefone,
-    itens: itensEnriquecidos,
-    total,
-    status: 'pendente',
-    observacoes: params.observacoes,
-    alerta_silenciado: false,
-    garcom_id: params.garcomId,
-    garcom_nome: params.garcomNome
-  });
-
-  // 2. Vincular com o sistema de Mesas Abertas do Caixa (skipKitchenSync evita duplicar itens recém-enviados à cozinha)
-  const mesas = await fetchMesasAbertas({ skipKitchenSync: true });
-  const mesaExistente = mesas.find((m: MesaAberta) => m.mesa_numero === params.mesaNumero);
+  const total = Number(itensEnriquecidos.reduce((acc, i) => acc + (Number(i.subtotal) || 0), 0).toFixed(2));
+  const pedidoId = generateUuid();
 
   const novosItensCarrinho: ItemCarrinho[] = itensEnriquecidos.map(item => ({
     id_temp: item.id_temp,
@@ -2020,67 +2185,45 @@ export async function criarPedidoCardapio(params: {
     medida_label: item.medida_label
   }));
 
-  if (mesaExistente) {
-    const carrinhoAtualizado = deduplicarItensPorTempId([
-      ...(mesaExistente.carrinho || []),
-      ...novosItensCarrinho
-    ]);
-    const totalAtualizado = Number(
-      carrinhoAtualizado.reduce((sum, item) => sum + (Number(item.subtotal) || 0), 0).toFixed(2)
-    );
-    const pedidosIds = Array.from(new Set([...(mesaExistente.pedidos_ids || []), pedido.id]));
-
-    await saveMesaAberta({
-      ...mesaExistente,
-      cliente_id: params.clienteId || mesaExistente.cliente_id,
-      cliente_nome: isNomeGenericoMesa(mesaExistente.cliente_nome) ? (params.clienteNome || mesaExistente.cliente_nome) : mesaExistente.cliente_nome,
-      cliente_telefone: mesaExistente.cliente_telefone || params.clienteTelefone,
-      carrinho: carrinhoAtualizado,
-      itens: undefined,
-      total: totalAtualizado,
-      pedidos_ids: pedidosIds,
-      garcom_id: params.garcomId || mesaExistente.garcom_id,
-      garcom_nome: params.garcomNome || mesaExistente.garcom_nome
-    });
-  } else {
-    await saveMesaAberta({
+  // 1. PRIMEIRO gravar/mesclar na comanda aberta (mesas_abertas) com UUID determinístico e mergeExisting: true.
+  // Isso impede duplicação de linhas e perda de itens quando dois garçons lançam simultaneamente,
+  // além de eliminar a corrida em que o Caixa via o pedido da cozinha antes da comanda existir.
+  await saveMesaAberta(
+    {
       mesa_id: `mesa-${params.mesaNumero}`,
       mesa_numero: params.mesaNumero,
       cliente_id: params.clienteId,
       cliente_nome: params.clienteNome,
       cliente_telefone: params.clienteTelefone,
       carrinho: novosItensCarrinho,
-      total: Number(total.toFixed(2)),
-      pedidos_ids: [pedido.id],
+      total,
+      pedidos_ids: [pedidoId],
       criado_em: new Date().toISOString(),
       garcom_id: params.garcomId,
       garcom_nome: params.garcomNome
-    });
-  }
+    },
+    { mergeExisting: true }
+  );
 
-  // 3. Registrar compra e vincular ao histórico do cliente automaticamente
-  let targetCliId = params.clienteId;
-  if (!targetCliId && params.clienteNome) {
-    const clientes = await fetchClientes();
-    const found = clientes.find(c => c.nome.trim().toLowerCase() === params.clienteNome.trim().toLowerCase());
-    if (found) targetCliId = found.id;
-  }
+  // 2. Gravar o pedido na fila da cozinha (KDS) com alerta ativo
+  const pedido = await savePedidoCozinha({
+    id: pedidoId,
+    mesa_numero: params.mesaNumero,
+    cliente_id: params.clienteId,
+    cliente_nome: params.clienteNome,
+    cliente_telefone: params.clienteTelefone,
+    itens: itensEnriquecidos,
+    total,
+    status: 'pendente',
+    observacoes: params.observacoes,
+    alerta_silenciado: false,
+    garcom_id: params.garcomId,
+    garcom_nome: params.garcomNome
+  });
 
-  if (targetCliId) {
-    try {
-      const origemAtendimento = params.garcomNome ? `Garçom ${params.garcomNome}` : 'Cardápio Digital';
-      await registerCompra(
-        targetCliId,
-        total,
-        true,
-        `Mesa ${params.mesaNumero} (${origemAtendimento}): ${params.itens.map(i => `${i.quantidade}x ${i.nome}`).join(', ')}`,
-        novosItensCarrinho,
-        `Mesa ${params.mesaNumero}`
-      );
-    } catch (err) {
-      console.warn('Erro ao registrar histórico de compra do cliente:', err);
-    }
-  }
+  // Nota: NÃO registramos venda (registerCompra) aqui porque o lançamento na comanda ainda não foi pago.
+  // A venda oficial, baixa de estoque e pontuação de fidelidade acontecem apenas no fechamento do Caixa,
+  // evitando faturamento e estoque duplicados.
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('novo_pedido_cozinha', { detail: pedido }));
@@ -2099,10 +2242,14 @@ export async function atualizarItensComandaGarcom(params: {
   const mesas = await fetchMesasAbertas({ skipKitchenSync: true });
   const mesaExistente = mesas.find((m: MesaAberta) => m.mesa_numero === params.mesaNumero);
 
+  const listaOriginalMesa = (mesaExistente?.carrinho && mesaExistente.carrinho.length > 0)
+    ? mesaExistente.carrinho
+    : (mesaExistente?.itens || []);
+
   const idsOriginaisMesa = new Set(
-    (mesaExistente?.carrinho || [])
-      .map(i => i.id_temp)
-      .filter((id): id is string => Boolean(id))
+    listaOriginalMesa
+      .map((i: any) => i.id_temp)
+      .filter((id: any): id is string => Boolean(id))
   );
 
   const carrinhoLimpo: ItemCarrinho[] = deduplicarItensPorTempId(
@@ -2122,14 +2269,11 @@ export async function atualizarItensComandaGarcom(params: {
       })
   );
 
-  // Sincronizar alterações e remoções nos pedidos ativos da Cozinha (KDS)
-  const pedidos = await fetchPedidosCozinha();
-  const pedidosAtivosMesa = pedidos.filter(
-    p =>
-      p.mesa_numero === params.mesaNumero &&
-      p.status !== 'entregue' &&
-      p.status !== 'cancelado'
-  );
+  // Sincronizar alterações e remoções apenas nos pedidos ativos desta mesa na Cozinha (KDS)
+  const pedidosAtivosMesa = await fetchPedidosCozinha({
+    apenasAtivos: true,
+    mesaNumero: params.mesaNumero
+  });
 
   if (carrinhoLimpo.length === 0) {
     // Todos os itens foram removidos: cancelar pedidos ativos na cozinha e liberar a comanda
@@ -2152,8 +2296,11 @@ export async function atualizarItensComandaGarcom(params: {
   }
 
   const mapaCarrinho = new Map<string, ItemCarrinho>();
+  const produtosPresentesNoCarrinho = new Set<string>();
   carrinhoLimpo.forEach(item => {
     if (item.id_temp) mapaCarrinho.set(item.id_temp, item);
+    if (item.produto?.id) produtosPresentesNoCarrinho.add(item.produto.id);
+    if (item.produto?.nome) produtosPresentesNoCarrinho.add(item.produto.nome.trim().toLowerCase());
   });
 
   for (const ped of pedidosAtivosMesa) {
@@ -2182,8 +2329,13 @@ export async function atualizarItensComandaGarcom(params: {
       } else if (pi.id_temp && idsOriginaisMesa.has(pi.id_temp)) {
         // Item estava na comanda e foi explicitamente retirado pelo garçom
         alterouPedido = true;
+      } else if (
+        !produtosPresentesNoCarrinho.has(pi.produto_id) &&
+        !produtosPresentesNoCarrinho.has((pi.nome || '').trim().toLowerCase())
+      ) {
+        // Item sem id_temp correspondente cujo produto não existe mais no carrinho atualizado: removido
+        alterouPedido = true;
       } else {
-        // Preserva item caso pertença a estrutura sem id_temp mapeado na mesa
         itensAtualizadosPedido.push(pi);
       }
     }
@@ -2340,8 +2492,98 @@ export async function autenticarColaborador(codigoAcesso: string, senha: string)
 // ==========================================
 // MÓDULO: COMANDA ONLINE (PEDIDOS DE CASA)
 // ==========================================
+function extrairPedidoOnlineDeKds(ped: PedidoCozinha): PedidoOnline {
+  const matchNum = (ped.cliente_nome || '').match(/\(Online\s*#(\d+)\)/i);
+  const numeroPedido = matchNum ? parseInt(matchNum[1], 10) : Math.floor((new Date(ped.criado_em || Date.now()).getTime() % 9000) + 1000);
+  const nomeLimpo = (ped.cliente_nome || 'Cliente Online').replace(/\s*\(Online\s*#\d+\)/i, '').trim();
+  const obs = ped.observacoes || '';
+  const tipo: 'entrega' | 'retirada' = obs.includes('[ENTREGA]') ? 'entrega' : 'retirada';
+
+  let formaPagamento: PedidoOnline['forma_pagamento'] = 'pix';
+  if (obs.includes('CARTAO_CREDITO')) formaPagamento = 'cartao_credito';
+  else if (obs.includes('CARTAO_DEBITO')) formaPagamento = 'cartao_debito';
+  else if (obs.includes('DINHEIRO')) formaPagamento = 'dinheiro';
+
+  let endereco: PedidoOnline['endereco'] | undefined = ped.online_detalhes?.endereco;
+  if (!endereco && tipo === 'entrega') {
+    const endMatch = obs.match(/End:\s*([^•]+)/i);
+    if (endMatch) {
+      const partes = endMatch[1].trim().split(' - ');
+      const ruaNum = (partes[0] || '').split(',');
+      endereco = {
+        rua: (ruaNum[0] || endMatch[1]).trim(),
+        numero: (ruaNum[1] || 'S/N').trim(),
+        bairro: (partes[1] || '').trim()
+      };
+    }
+  }
+
+  return {
+    id: ped.id,
+    numero_pedido: numeroPedido,
+    cliente_nome: nomeLimpo,
+    cliente_telefone: ped.cliente_telefone || '',
+    tipo: ped.online_detalhes?.tipo || tipo,
+    endereco,
+    forma_pagamento: ped.online_detalhes?.forma_pagamento || formaPagamento,
+    troco_para: ped.online_detalhes?.troco_para,
+    itens: ped.itens || [],
+    total: Number(ped.total) || 0,
+    observacoes: ped.observacoes,
+    status:
+      ped.status === 'entregue'
+        ? 'entregue'
+        : ped.status === 'cancelado'
+          ? 'cancelado'
+          : ped.status === 'preparando'
+            ? 'em_preparo'
+            : ped.status === 'pronto'
+              ? 'pronto'
+              : 'pendente',
+    criado_em: ped.criado_em || new Date().toISOString(),
+    mensagem_whatsapp: ped.online_detalhes?.mensagem_whatsapp
+  };
+}
+
 export async function fetchPedidosOnline(): Promise<PedidoOnline[]> {
-  return getLocal<PedidoOnline[]>(STORAGE_KEYS.PEDIDOS_ONLINE, []);
+  const locais = getLocal<PedidoOnline[]>(STORAGE_KEYS.PEDIDOS_ONLINE, []);
+
+  // Sincronizar com pedidos_cozinha mesa_numero = 99 no Supabase para receber pedidos feitos de outros dispositivos
+  if (isSupabaseConfigured && supabase) {
+    try {
+      const remotosKds = await fetchPedidosCozinha({ mesaNumero: 99, limit: 50 });
+      if (remotosKds.length > 0) {
+        const byId = new Map<string, PedidoOnline>();
+        for (const loc of locais) {
+          byId.set(loc.id, loc);
+        }
+        for (const kds of remotosKds) {
+          const existente = byId.get(kds.id);
+          if (existente) {
+            // Atualizar status se já foi entregue/cancelado remotamente
+            const statusAtualizado =
+              existente.status === 'pago'
+                ? 'pago'
+                : kds.status === 'entregue' || kds.status === 'cancelado'
+                  ? kds.status
+                  : existente.status;
+            byId.set(kds.id, { ...existente, status: statusAtualizado });
+          } else {
+            byId.set(kds.id, extrairPedidoOnlineDeKds(kds));
+          }
+        }
+        const merged = Array.from(byId.values()).sort(
+          (a, b) => new Date(b.criado_em).getTime() - new Date(a.criado_em).getTime()
+        );
+        setLocal(STORAGE_KEYS.PEDIDOS_ONLINE, merged);
+        return merged;
+      }
+    } catch (e) {
+      console.warn('Erro ao sincronizar pedidos online do Supabase:', e);
+    }
+  }
+
+  return locais;
 }
 
 export async function savePedidoOnline(dados: {
@@ -2424,10 +2666,43 @@ export async function savePedidoOnline(dados: {
   const novaLista = [novoPedidoOnline, ...pedidosExistentes];
   setLocal(STORAGE_KEYS.PEDIDOS_ONLINE, novaLista);
 
-  // 2. Criar pedido na cozinha (KDS) com identificação clara de Pedido Online
+  // 2. Vincular na comanda online das mesas abertas do Caixa com mergeExisting (evita duplicação/perda)
+  const novosItensCarrinho: ItemCarrinho[] = dados.itens.map(item => ({
+    id_temp: item.id_temp || `item-on-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+    produto: {
+      id: item.produto_id,
+      categoria_id: '',
+      nome: item.nome,
+      preco: item.preco_unitario,
+      ativo: true,
+      unidade_venda: item.unidade_venda
+    },
+    quantidade: item.quantidade,
+    subtotal: Number((item.subtotal || 0).toFixed(2)),
+    peso_gramas: item.peso_gramas,
+    medida_label: item.medida_label
+  }));
+
+  await saveMesaAberta(
+    {
+      mesa_id: 'mesa-online-99',
+      mesa_numero: 99,
+      cliente_nome: dados.clienteNome,
+      cliente_telefone: dados.clienteTelefone,
+      carrinho: novosItensCarrinho,
+      total: Number(total.toFixed(2)),
+      pedidos_ids: [pedId],
+      criado_em: agora,
+      is_online: true
+    },
+    { mergeExisting: true }
+  );
+
+  // 3. Criar pedido na cozinha (KDS) com o MESMO ID do pedido online para sincronização entre dispositivos
   const obsKds = `${dados.tipo === 'entrega' ? '🛵 [ENTREGA]' : '🛍️ [RETIRADA]'} • ${dados.formaPagamento.toUpperCase()}${dados.endereco ? ` • End: ${dados.endereco.rua}, ${dados.endereco.numero} - ${dados.endereco.bairro}` : ''}${dados.observacoes ? ` • Obs: ${dados.observacoes}` : ''}`;
 
   const pedidoCozinha = await savePedidoCozinha({
+    id: pedId,
     mesa_numero: 99, // 99 = Comanda Online
     cliente_nome: `${dados.clienteNome} (Online #${proximoNumero})`,
     cliente_telefone: dados.clienteTelefone,
@@ -2444,60 +2719,6 @@ export async function savePedidoOnline(dados: {
       mensagem_whatsapp: mensagemWhatsapp
     }
   });
-
-  // 3. Vincular também na comanda online das mesas abertas do Caixa (skipKitchenSync evita duplicação)
-  const mesas = await fetchMesasAbertas({ skipKitchenSync: true });
-  const mesaOnlineExistente = mesas.find((m: MesaAberta) => m.mesa_numero === 99);
-
-  const novosItensCarrinho: ItemCarrinho[] = dados.itens.map(item => ({
-    id_temp: item.id_temp,
-    produto: {
-      id: item.produto_id,
-      categoria_id: '',
-      nome: item.nome,
-      preco: item.preco_unitario,
-      ativo: true,
-      unidade_venda: item.unidade_venda
-    },
-    quantidade: item.quantidade,
-    subtotal: Number((item.subtotal || 0).toFixed(2)),
-    peso_gramas: item.peso_gramas,
-    medida_label: item.medida_label
-  }));
-
-  if (mesaOnlineExistente) {
-    const carrinhoAtualizado = deduplicarItensPorTempId([
-      ...(mesaOnlineExistente.carrinho || []),
-      ...novosItensCarrinho
-    ]);
-    const totalAtualizado = Number(
-      carrinhoAtualizado.reduce((sum, item) => sum + (Number(item.subtotal) || 0), 0).toFixed(2)
-    );
-    const pedidosIds = Array.from(new Set([...(mesaOnlineExistente.pedidos_ids || []), pedidoCozinha.id]));
-
-    await saveMesaAberta({
-      ...mesaOnlineExistente,
-      cliente_nome: `${dados.clienteNome} (e outros)`,
-      cliente_telefone: dados.clienteTelefone,
-      carrinho: carrinhoAtualizado,
-      itens: undefined,
-      total: totalAtualizado,
-      pedidos_ids: pedidosIds,
-      is_online: true
-    });
-  } else {
-    await saveMesaAberta({
-      mesa_id: 'mesa-online-99',
-      mesa_numero: 99,
-      cliente_nome: dados.clienteNome,
-      cliente_telefone: dados.clienteTelefone,
-      carrinho: novosItensCarrinho,
-      total: Number(total.toFixed(2)),
-      pedidos_ids: [pedidoCozinha.id],
-      criado_em: agora,
-      is_online: true
-    });
-  }
 
   // 4. Cadastrar ou atualizar cliente no CRM de fidelidade
   try {
@@ -2522,6 +2743,22 @@ export async function updateStatusPedidoOnline(id: string, status: PedidoOnline[
   const pedidos = getLocal<PedidoOnline[]>(STORAGE_KEYS.PEDIDOS_ONLINE, []);
   const updated = pedidos.map(p => p.id === id ? { ...p, status } : p);
   setLocal(STORAGE_KEYS.PEDIDOS_ONLINE, updated);
+
+  // Sincronizar status com pedidos_cozinha no Supabase
+  const statusKds: PedidoCozinhaStatus =
+    status === 'pago' || status === 'entregue'
+      ? 'entregue'
+      : status === 'cancelado'
+        ? 'cancelado'
+        : status === 'em_preparo'
+          ? 'preparando'
+          : status === 'saiu_para_entrega' || status === 'pronto'
+            ? 'pronto'
+            : 'pendente';
+  await updateStatusPedidoCozinha(id, statusKds, {
+    alerta_silenciado: statusKds === 'entregue' || statusKds === 'cancelado'
+  });
+
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('pedidos_online_atualizados'));
     window.dispatchEvent(new CustomEvent('storage'));
@@ -2532,6 +2769,10 @@ export async function deletePedidoOnline(id: string): Promise<void> {
   const pedidos = getLocal<PedidoOnline[]>(STORAGE_KEYS.PEDIDOS_ONLINE, []);
   const updated = pedidos.filter(p => p.id !== id);
   setLocal(STORAGE_KEYS.PEDIDOS_ONLINE, updated);
+
+  // Cancelar também na cozinha/Supabase para que não reapareça na sincronização
+  await updateStatusPedidoCozinha(id, 'cancelado', { alerta_silenciado: true });
+
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('pedidos_online_atualizados'));
     window.dispatchEvent(new CustomEvent('storage'));
@@ -3136,21 +3377,26 @@ export async function deleteFichaTecnica(id: string): Promise<void> {
 }
 
 export async function registrarCompraInsumo(insumoId: string, quantidade: number, valorTotalPago: number): Promise<void> {
+  if (!Number.isFinite(quantidade) || quantidade <= 0) {
+    throw new Error('Quantidade de compra de insumo deve ser maior que zero.');
+  }
+  if (!Number.isFinite(valorTotalPago) || valorTotalPago < 0) {
+    throw new Error('Valor pago de compra de insumo inválido.');
+  }
   const insumos = await fetchInsumos();
   const insumo = insumos.find(i => i.id === insumoId);
   if (!insumo) return;
-  const novoPrecoCusto = valorTotalPago / quantidade;
+  const novoPrecoCusto = Number((valorTotalPago / quantidade).toFixed(4));
   await saveInsumo({
     ...insumo,
     preco_custo: novoPrecoCusto,
-    quantidade_estoque: (insumo.quantidade_estoque||0) + quantidade
+    quantidade_estoque: (insumo.quantidade_estoque || 0) + quantidade
   });
   
   // Recalcular custos de produção de todos os produtos com receitas
   recalcularTodosCustosProdutos();
 
-  const getLocal = (k: string, d: any) => { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; };
-  const historico = getLocal('panificadora_historico_compras_insumos', []);
+  const historico = getLocal<any[]>(STORAGE_KEYS.HISTORICO_COMPRAS, []);
   const novoRegistro = {
     id: 'hist-' + Date.now(),
     insumo_id: insumoId,
@@ -3158,7 +3404,7 @@ export async function registrarCompraInsumo(insumoId: string, quantidade: number
     quantidade: quantidade,
     data: new Date().toISOString()
   };
-  localStorage.setItem('panificadora_historico_compras_insumos', JSON.stringify([novoRegistro, ...historico]));
+  setLocal(STORAGE_KEYS.HISTORICO_COMPRAS, [novoRegistro, ...historico]);
 }
 
 export async function fetchCustosFixos(): Promise<import('../types').CustosFixosConfig> {

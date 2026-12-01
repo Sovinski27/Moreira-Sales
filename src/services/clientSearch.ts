@@ -24,8 +24,8 @@ export function buscarClientePorTelefone(
 
   if (digits.length >= 8) {
     const match = clientes.find((c) => {
-      const cDigits = cleanPhone(c.whatsapp);
-      return cDigits === digits || cDigits.endsWith(digits) || (digits.length >= 10 && digits.endsWith(cDigits));
+      const cDigits = cleanPhone(c.whatsapp || '');
+      return cDigits.length >= 8 && (cDigits === digits || cDigits.endsWith(digits) || (digits.length >= 10 && digits.endsWith(cDigits)));
     });
 
     if (match) {

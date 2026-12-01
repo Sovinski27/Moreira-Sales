@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { 
   UtensilsCrossed, 
   Receipt, 
@@ -45,6 +45,7 @@ import {
   STORAGE_KEYS 
 } from '../services/db';
 import { PesoProdutoModal, ehProdutoPorPeso, ResultadoPesoProduto } from '../components/PesoProdutoModal';
+import { isSupabaseConfigured, supabase } from '../services/supabase';
 
 const OBS_RAPIDAS_GARCOM = [
   'Sem cebola',
@@ -165,32 +166,87 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
     setLocal(STORAGE_KEYS.GARCOM_SESSAO, null);
   };
 
-  // Carregar produtos, categorias e comandas
-  const recarregarDados = useCallback(() => {
+  // Travas síncronas contra duplo toque no celular (impede envio duplicado de pedidos)
+  const enviandoRef = useRef(false);
+  const salvandoEdicaoRef = useRef(false);
+
+  // Carregar catálogo sob demanda (montagem e eventos de alteração — nunca em polling)
+  const recarregarCatalogo = useCallback(() => {
     fetchProdutos().then(setProdutos);
     fetchCategorias().then(setCategorias);
-    fetchMesasAbertas().then(setMesasAbertas);
   }, []);
 
-  useEffect(() => {
-    recarregarDados();
-    const interval = setInterval(recarregarDados, 3000);
+  // Carregar apenas comandas abertas (leve)
+  const recarregarMesas = useCallback(() => {
+    fetchMesasAbertas({ skipKitchenSync: true }).then(setMesasAbertas);
+  }, []);
 
-    window.addEventListener('mesas_atualizadas', recarregarDados);
-    window.addEventListener('pedidos_cozinha_atualizados', recarregarDados);
-    window.addEventListener('novo_pedido_cozinha', recarregarDados);
-    window.addEventListener('catalogo_atualizado', recarregarDados);
-    window.addEventListener('produtos_atualizados', recarregarDados);
+  const recarregarDados = useCallback(() => {
+    recarregarMesas();
+  }, [recarregarMesas]);
+
+  useEffect(() => {
+    recarregarCatalogo();
+    recarregarMesas();
+
+    let debounceMesas: ReturnType<typeof setTimeout> | null = null;
+    const handleMesasUpdate = () => {
+      if (debounceMesas) clearTimeout(debounceMesas);
+      debounceMesas = setTimeout(() => recarregarMesas(), 200);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        recarregarMesas();
+      }
+    };
+
+    // Fallback periódico leve (15s) apenas para comandas e somente com a aba visível
+    const interval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        recarregarMesas();
+      }
+    }, 15000);
+
+    // Supabase Realtime para atualização instantânea de comandas e catálogo sem bombardear o banco
+    let realtimeChannel: any = null;
+    if (isSupabaseConfigured && supabase) {
+      try {
+        realtimeChannel = supabase
+          .channel('garcom-mesas-sync')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'mesas_abertas' }, handleMesasUpdate)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'produtos' }, recarregarCatalogo)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'categorias' }, recarregarCatalogo)
+          .subscribe();
+      } catch {
+        // fallback no polling suave
+      }
+    }
+
+    window.addEventListener('mesas_atualizadas', handleMesasUpdate);
+    window.addEventListener('pedidos_cozinha_atualizados', handleMesasUpdate);
+    window.addEventListener('novo_pedido_cozinha', handleMesasUpdate);
+    window.addEventListener('catalogo_atualizado', recarregarCatalogo);
+    window.addEventListener('produtos_atualizados', recarregarCatalogo);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
+      if (debounceMesas) clearTimeout(debounceMesas);
       clearInterval(interval);
-      window.removeEventListener('mesas_atualizadas', recarregarDados);
-      window.removeEventListener('pedidos_cozinha_atualizados', recarregarDados);
-      window.removeEventListener('novo_pedido_cozinha', recarregarDados);
-      window.removeEventListener('catalogo_atualizado', recarregarDados);
-      window.removeEventListener('produtos_atualizados', recarregarDados);
+      if (realtimeChannel && supabase) {
+        try {
+          supabase.removeChannel(realtimeChannel);
+        } catch {
+          // noop
+        }
+      }
+      window.removeEventListener('mesas_atualizadas', handleMesasUpdate);
+      window.removeEventListener('pedidos_cozinha_atualizados', handleMesasUpdate);
+      window.removeEventListener('novo_pedido_cozinha', handleMesasUpdate);
+      window.removeEventListener('catalogo_atualizado', recarregarCatalogo);
+      window.removeEventListener('produtos_atualizados', recarregarCatalogo);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [recarregarDados]);
+  }, [recarregarCatalogo, recarregarMesas]);
 
   // Comanda existente no banco (se já estiver ocupada)
   const comandaExistente = useMemo(() => {
@@ -235,10 +291,15 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
     setItensLancamento(prev => {
       const idx = prev.findIndex(item => item.produto_id === produto.id && !item.observacao && !item.peso_gramas);
       if (idx >= 0) {
-        const novo = [...prev];
-        novo[idx].quantidade += 1;
-        novo[idx].subtotal = Number((novo[idx].quantidade * novo[idx].preco_unitario).toFixed(2));
-        return novo;
+        return prev.map((item, i) => {
+          if (i !== idx) return item;
+          const novaQtd = item.quantidade + 1;
+          return {
+            ...item,
+            quantidade: novaQtd,
+            subtotal: Number((novaQtd * item.preco_unitario).toFixed(2))
+          };
+        });
       }
       const novoItem: ItemPedidoCozinha = {
         id_temp: `item-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
@@ -360,7 +421,25 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
     const alvo = mesaAlvo || comandaExistente;
     if (!alvo) return;
     setMesaEditandoNumero(alvo.mesa_numero);
-    const copia: ItemCarrinho[] = (alvo.carrinho || []).map(item => ({
+    const fonteItens = (alvo.carrinho && alvo.carrinho.length > 0)
+      ? alvo.carrinho
+      : ((alvo.itens || []).map((it: any, idx: number) => ({
+          id_temp: it.id_temp || `item-${idx}-${it.produto_id || it.nome}`,
+          produto: it.produto || {
+            id: it.produto_id || `prod-${idx}`,
+            categoria_id: '',
+            nome: it.nome || 'Produto',
+            preco: Number(it.preco_unitario || it.preco || 0),
+            ativo: true,
+            unidade_venda: it.unidade_venda
+          },
+          quantidade: Number(it.quantidade) || 1,
+          subtotal: Number(it.subtotal || 0),
+          observacao: it.observacao,
+          peso_gramas: it.peso_gramas,
+          medida_label: it.medida_label
+        })) as ItemCarrinho[]);
+    const copia: ItemCarrinho[] = fonteItens.map(item => ({
       ...item,
       produto: { ...item.produto }
     }));
@@ -434,7 +513,8 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
   }, [comandaAlvoEdicao, itensLancadosEditando]);
 
   const handleSalvarEdicaoLancados = async () => {
-    if (!comandaAlvoEdicao || salvandoEdicaoLancados) return;
+    if (!comandaAlvoEdicao || salvandoEdicaoLancados || salvandoEdicaoRef.current) return;
+    salvandoEdicaoRef.current = true;
     setSalvandoEdicaoLancados(true);
     try {
       const num = comandaAlvoEdicao.mesa_numero;
@@ -463,6 +543,7 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
       setErroMsg('Não foi possível salvar as alterações. Tente novamente.');
       setTimeout(() => setErroMsg(null), 4000);
     } finally {
+      salvandoEdicaoRef.current = false;
       setSalvandoEdicaoLancados(false);
     }
   };
@@ -485,14 +566,16 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
 
   // Enviar Pedido para a Cozinha e Gravar na Comanda
   const handleConfirmarEnvio = async () => {
-    if (!comandaNumero || itensLancamento.length === 0 || enviando) return;
+    if (!comandaNumero || itensLancamento.length === 0 || enviando || enviandoRef.current) return;
 
+    enviandoRef.current = true;
     setEnviando(true);
     try {
+      const itensSnapshot = itensLancamento.map(i => ({ ...i }));
       await criarPedidoCardapio({
         mesaNumero: comandaNumero,
         clienteNome: clienteNome.trim() || `Comanda ${comandaNumero}`,
-        itens: itensLancamento,
+        itens: itensSnapshot,
         observacoes: observacoesGerais.trim() || undefined,
         garcomId: garcomLogado?.id,
         garcomNome: garcomLogado?.nome
@@ -518,6 +601,7 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
       setErroMsg('Erro ao enviar pedido. Verifique a conexão e tente novamente.');
       setTimeout(() => setErroMsg(null), 4000);
     } finally {
+      enviandoRef.current = false;
       setEnviando(false);
     }
   };
@@ -733,7 +817,7 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
                   >
                     <Pencil className="w-3 h-3" />
                     <span>
-                      Editar lançados ({(comandaExistente.carrinho || []).length}) • R$ {comandaExistente.total.toFixed(2)}
+                      Editar lançados ({(comandaExistente.carrinho || []).length}) • R$ {Number(comandaExistente.total || 0).toFixed(2)}
                     </span>
                   </button>
                 )}
@@ -1230,7 +1314,7 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
                             {item.nome}
                           </p>
                           <p className="text-xs text-stone-500 font-mono tabular-nums mt-0.5">
-                            R$ {item.preco_unitario.toFixed(2)} {isPeso ? 'porção' : 'un.'}
+                            R$ {Number(item.preco_unitario || 0).toFixed(2)} {isPeso ? 'porção' : 'un.'}
                           </p>
                           {item.observacao && !obsAberta && (
                             <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200/80 rounded-lg px-2 py-1 mt-1.5 inline-flex items-center gap-1 font-medium">
@@ -1241,7 +1325,7 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
                         </div>
 
                         <span className="font-black font-mono tabular-nums text-stone-900 text-sm shrink-0">
-                          R$ {item.subtotal.toFixed(2)}
+                          R$ {Number(item.subtotal || 0).toFixed(2)}
                         </span>
                       </div>
 
@@ -1461,7 +1545,7 @@ export const GarcomPage: React.FC<GarcomPageProps> = ({
                     </div>
 
                     <span className="font-black font-mono tabular-nums text-stone-900 text-sm shrink-0">
-                      R$ {mesa.total.toFixed(2)}
+                      R$ {Number(mesa.total || 0).toFixed(2)}
                     </span>
                   </div>
 

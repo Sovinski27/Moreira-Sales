@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useLoyalty } from '../context/LoyaltyContext';
 import { Store, BarChart3, ChefHat, QrCode, Database, Sparkles, Lock, UtensilsCrossed, Globe } from 'lucide-react';
 import { fetchPedidosCozinha } from '../services/db';
+import { isSupabaseConfigured, supabase } from '../services/supabase';
 import { PedidoCozinha } from '../types';
 import { isAdminSessionActive } from '../services/adminAuth';
 import { Footer } from './Footer';
@@ -31,10 +32,10 @@ export const Layout: React.FC<LayoutProps> = ({
     return () => window.removeEventListener('admin_auth_changed', handleAuth);
   }, []);
 
-  // Monitorar pedidos da cozinha para exibir notificação em tempo real no menu
+  // Monitorar apenas pedidos ativos da cozinha para exibir notificação em tempo real no menu
   const carregarPedidos = async () => {
     try {
-      const lista = await fetchPedidosCozinha();
+      const lista = await fetchPedidosCozinha({ apenasAtivos: true });
       setPedidosCozinha(lista);
     } catch (e) {
       console.warn('Erro ao checar pedidos na barra superior:', e);
@@ -43,18 +44,53 @@ export const Layout: React.FC<LayoutProps> = ({
 
   useEffect(() => {
     carregarPedidos();
-    const interval = setInterval(carregarPedidos, 3000);
 
-    const handleAtualizacao = () => carregarPedidos();
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleAtualizacao = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => carregarPedidos(), 200);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') carregarPedidos();
+    };
+
+    const interval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        carregarPedidos();
+      }
+    }, 20000);
+
+    let realtimeChannel: any = null;
+    if (isSupabaseConfigured && supabase) {
+      try {
+        realtimeChannel = supabase
+          .channel('layout-kds-badge')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'pedidos_cozinha' }, handleAtualizacao)
+          .subscribe();
+      } catch {
+        // fallback no polling suave
+      }
+    }
+
     window.addEventListener('pedidos_cozinha_atualizados', handleAtualizacao);
     window.addEventListener('novo_pedido_cozinha', handleAtualizacao);
     window.addEventListener('storage', handleAtualizacao);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       clearInterval(interval);
+      if (realtimeChannel && supabase) {
+        try {
+          supabase.removeChannel(realtimeChannel);
+        } catch {
+          // noop
+        }
+      }
       window.removeEventListener('pedidos_cozinha_atualizados', handleAtualizacao);
       window.removeEventListener('novo_pedido_cozinha', handleAtualizacao);
       window.removeEventListener('storage', handleAtualizacao);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, []);
 

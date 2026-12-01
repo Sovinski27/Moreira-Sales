@@ -124,7 +124,7 @@ export async function emitirNotaFiscal(
         codigo_produto: item.produto.id,
         nome: item.produto.nome,
         quantidade: item.quantidade,
-        unidade: 'UN',
+        unidade: (item.medida_label || item.produto.unidade_venda || 'UN').toUpperCase().slice(0, 6),
         valor_unitario: item.produto.preco,
         subtotal: item.subtotal,
         valor_total: item.subtotal,
@@ -376,9 +376,9 @@ export async function atualizarNotaFiscal(
     const detalhesItens = itensNormalizados
       .map(i => `${i.quantidade}x ${i.nome}`)
       .join(', ');
+    const valorAlterado = Math.abs(valorTotal - Number(notaOriginal.valor_total || 0)) > 0.005;
     await syncCompraComNota(notaAtualizada.compra_id, {
-      valor: valorTotal,
-      detalhes: detalhesItens,
+      ...(valorAlterado ? { valor: valorTotal, detalhes: detalhesItens } : {}),
       forma_pagamento: notaAtualizada.forma_pagamento,
       cancelada: statusFinal === 'cancelada'
     });

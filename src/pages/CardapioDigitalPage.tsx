@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Wheat, 
   ShoppingCart, 
@@ -33,6 +33,7 @@ import {
 import { cleanPhone, formatPhoneDisplay } from '../services/whatsapp';
 import { Footer } from '../components/Footer';
 import { PesoProdutoModal, ehProdutoPorPeso, ResultadoPesoProduto } from '../components/PesoProdutoModal';
+import { isSupabaseConfigured, supabase } from '../services/supabase';
 
 interface CardapioDigitalPageProps {
   mesaInicial?: number;
@@ -259,13 +260,14 @@ export const CardapioDigitalPage: React.FC<CardapioDigitalPageProps> = ({
     setAcessouCardapio(false);
   };
 
-  // Monitorar pedidos da cozinha para a mesa
+  // Monitorar pedidos da cozinha apenas para esta mesa
   const mesaNumeroAtual = parseInt(mesaInput, 10) || 1;
+  const enviandoPedidoRef = useRef(false);
 
   const atualizarPedidosMesa = async () => {
     try {
-      const todos = await fetchPedidosCozinha();
-      const daMesa = todos.filter(p => p.mesa_numero === mesaNumeroAtual && p.status !== 'cancelado');
+      const daMesaTodos = await fetchPedidosCozinha({ mesaNumero: mesaNumeroAtual });
+      const daMesa = daMesaTodos.filter(p => p.mesa_numero === mesaNumeroAtual && p.status !== 'cancelado');
       setPedidosAtivosMesa(daMesa);
 
       if (ultimoPedidoEnviado) {
@@ -280,18 +282,57 @@ export const CardapioDigitalPage: React.FC<CardapioDigitalPageProps> = ({
   useEffect(() => {
     if (acessouCardapio) {
       atualizarPedidosMesa();
-      const interval = setInterval(atualizarPedidosMesa, 3000);
 
-      const handleUpdate = () => atualizarPedidosMesa();
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      const handleUpdate = () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => atualizarPedidosMesa(), 250);
+      };
+      const handleVisibility = () => {
+        if (document.visibilityState === 'visible') atualizarPedidosMesa();
+      };
+
+      const interval = setInterval(() => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          atualizarPedidosMesa();
+        }
+      }, 15000);
+
+      let realtimeChannel: any = null;
+      if (isSupabaseConfigured && supabase) {
+        try {
+          realtimeChannel = supabase
+            .channel(`cardapio-mesa-${mesaNumeroAtual}`)
+            .on(
+              'postgres_changes',
+              { event: '*', schema: 'public', table: 'pedidos_cozinha', filter: `mesa_numero=eq.${mesaNumeroAtual}` },
+              handleUpdate
+            )
+            .subscribe();
+        } catch {
+          // fallback no polling suave
+        }
+      }
+
       window.addEventListener('pedidos_cozinha_atualizados', handleUpdate);
       window.addEventListener('novo_pedido_cozinha', handleUpdate);
       window.addEventListener('storage', handleUpdate);
+      document.addEventListener('visibilitychange', handleVisibility);
 
       return () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
         clearInterval(interval);
+        if (realtimeChannel && supabase) {
+          try {
+            supabase.removeChannel(realtimeChannel);
+          } catch {
+            // noop
+          }
+        }
         window.removeEventListener('pedidos_cozinha_atualizados', handleUpdate);
         window.removeEventListener('novo_pedido_cozinha', handleUpdate);
         window.removeEventListener('storage', handleUpdate);
+        document.removeEventListener('visibilitychange', handleVisibility);
       };
     }
   }, [acessouCardapio, mesaNumeroAtual, ultimoPedidoEnviado?.id]);
@@ -304,12 +345,17 @@ export const CardapioDigitalPage: React.FC<CardapioDigitalPageProps> = ({
     }
 
     setCarrinho(prev => {
-      const idxExistente = prev.findIndex(item => item.produto_id === produto.id && item.observacao === (observacao || '') && !item.peso_gramas);
+      const idxExistente = prev.findIndex(item => item.produto_id === produto.id && (item.observacao || '') === (observacao || '') && !item.peso_gramas);
       if (idxExistente >= 0) {
-        const novo = [...prev];
-        novo[idxExistente].quantidade += 1;
-        novo[idxExistente].subtotal = Number((novo[idxExistente].quantidade * produto.preco).toFixed(2));
-        return novo;
+        return prev.map((item, i) => {
+          if (i !== idxExistente) return item;
+          const novaQtd = item.quantidade + 1;
+          return {
+            ...item,
+            quantidade: novaQtd,
+            subtotal: Number((novaQtd * produto.preco).toFixed(2))
+          };
+        });
       } else {
         return [
           ...prev,
@@ -391,8 +437,9 @@ export const CardapioDigitalPage: React.FC<CardapioDigitalPageProps> = ({
 
   // Enviar pedido da mesa para a cozinha (KDS)
   const handleEnviarPedidoParaCozinha = async () => {
-    if (carrinho.length === 0) return;
+    if (carrinho.length === 0 || enviandoPedido || enviandoPedidoRef.current) return;
 
+    enviandoPedidoRef.current = true;
     setEnviandoPedido(true);
     try {
       const numMesa = parseInt(mesaInput.trim(), 10) || 1;
@@ -416,7 +463,7 @@ export const CardapioDigitalPage: React.FC<CardapioDigitalPageProps> = ({
         clienteTelefone: telLimpo || undefined,
         clienteId: cliId,
         observacoes: observacoesGerais.trim() || undefined,
-        itens: carrinho
+        itens: carrinho.map(i => ({ ...i }))
       });
 
       setUltimoPedidoEnviado(pedidoCriado);
@@ -431,6 +478,7 @@ export const CardapioDigitalPage: React.FC<CardapioDigitalPageProps> = ({
       console.error('Falha ao enviar pedido:', err);
       setErroEnvio(err?.message || 'Erro ao enviar o pedido para a cozinha. Tente novamente.');
     } finally {
+      enviandoPedidoRef.current = false;
       setEnviandoPedido(false);
     }
   };

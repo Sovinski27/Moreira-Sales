@@ -26,9 +26,10 @@ import { PedidoCozinha, PedidoCozinhaStatus } from '../types';
 import { 
   fetchPedidosCozinha, 
   updateStatusPedidoCozinha, 
-  silenciarAlertaPedido, 
+  silenciarAlertaPedido,
   silenciarTodosAlertas 
 } from '../services/db';
+import { isSupabaseConfigured, supabase } from '../services/supabase';
 import { kitchenAlarm } from '../services/soundAlarm';
 import { QrCodeMesasModal } from '../components/QrCodeMesasModal';
 
@@ -61,23 +62,56 @@ export const CozinhaPage: React.FC = () => {
   useEffect(() => {
     carregarPedidos();
 
-    // Sincronização periódica em tempo real (2.5 segundos)
-    const interval = setInterval(() => {
-      carregarPedidos();
-      setHoraAtual(Date.now());
-    }, 2500);
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleUpdate = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => carregarPedidos(), 200);
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') carregarPedidos();
+    };
+
+    // Fallback suave de sincronização (15s apenas visível) + relógio local sem rede
+    const syncInterval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        carregarPedidos();
+      }
+    }, 15000);
+    const clockInterval = setInterval(() => setHoraAtual(Date.now()), 30000);
+
+    let realtimeChannel: any = null;
+    if (isSupabaseConfigured && supabase) {
+      try {
+        realtimeChannel = supabase
+          .channel('cozinha-kds-sync')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'pedidos_cozinha' }, handleUpdate)
+          .subscribe();
+      } catch {
+        // fallback no polling suave
+      }
+    }
 
     // Eventos de pedidos novos emitidos em tempo real pelo Cardápio ou Caixa
-    const handleUpdate = () => carregarPedidos();
     window.addEventListener('pedidos_cozinha_atualizados', handleUpdate);
     window.addEventListener('novo_pedido_cozinha', handleUpdate);
     window.addEventListener('storage', handleUpdate);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
-      clearInterval(interval);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      clearInterval(syncInterval);
+      clearInterval(clockInterval);
+      if (realtimeChannel && supabase) {
+        try {
+          supabase.removeChannel(realtimeChannel);
+        } catch {
+          // noop
+        }
+      }
       window.removeEventListener('pedidos_cozinha_atualizados', handleUpdate);
       window.removeEventListener('novo_pedido_cozinha', handleUpdate);
       window.removeEventListener('storage', handleUpdate);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, []);
 
@@ -109,11 +143,12 @@ export const CozinhaPage: React.FC = () => {
     await carregarPedidos();
   };
 
-  // Mover status do pedido (via arrastar ou via clique)
+  // Mover status do pedido (via arrastar ou via clique) em operação única atômica
   const handleMudarStatus = async (id: string, novoStatus: PedidoCozinhaStatus) => {
-    await updateStatusPedidoCozinha(id, novoStatus);
-    await silenciarAlertaPedido(id);
-    await carregarPedidos();
+    setPedidos(prev =>
+      prev.map(p => (p.id === id ? { ...p, status: novoStatus, alerta_silenciado: true } : p))
+    );
+    await updateStatusPedidoCozinha(id, novoStatus, { alerta_silenciado: true });
   };
 
   // -------------------------------------------------------------
@@ -287,7 +322,7 @@ export const CozinhaPage: React.FC = () => {
                 </div>
               </div>
               <span className="font-mono text-[11px] text-stone-400 shrink-0">
-                R$ {item.subtotal.toFixed(2)}
+                R$ {Number(item.subtotal || 0).toFixed(2)}
               </span>
             </div>
           ))}
@@ -302,7 +337,7 @@ export const CozinhaPage: React.FC = () => {
         {/* Rodapé do Card e Ações Rápidas de Transição */}
         <div className="pt-1 flex items-center justify-between gap-2">
           <div className="text-[11px] font-bold text-stone-500">
-            Total: <span className="font-mono font-black text-stone-900">R$ {pedido.total.toFixed(2)}</span>
+            Total: <span className="font-mono font-black text-stone-900">R$ {Number(pedido.total || 0).toFixed(2)}</span>
           </div>
 
           {/* Botões rápidos complementares ao Drag & Drop */}
@@ -612,7 +647,7 @@ export const CozinhaPage: React.FC = () => {
                 <div key={p.id} className="p-3 bg-stone-50 rounded-2xl border border-stone-200 text-xs">
                   <div className="flex items-center justify-between font-bold text-stone-800 mb-1">
                     <span>Mesa {p.mesa_numero < 10 ? `0${p.mesa_numero}` : p.mesa_numero}</span>
-                    <span className="text-emerald-700 font-mono">R$ {p.total.toFixed(2)}</span>
+                    <span className="text-emerald-700 font-mono">R$ {Number(p.total || 0).toFixed(2)}</span>
                   </div>
                   <p className="text-stone-500 truncate mb-1.5">{p.cliente_nome}</p>
                   <p className="text-[11px] text-stone-400">

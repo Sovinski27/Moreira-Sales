@@ -27,6 +27,7 @@ import {
   updateStatusPedidoOnline, 
   deletePedidoOnline 
 } from '../services/db';
+import { isSupabaseConfigured, supabase } from '../services/supabase';
 import { getWhatsAppUrl, formatPhoneDisplay } from '../services/whatsapp';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -64,14 +65,50 @@ export const ModalComandaOnlineCaixa: React.FC<ModalComandaOnlineCaixaProps> = (
   useEffect(() => {
     if (isOpen) {
       carregarPedidos();
-      const interval = setInterval(carregarPedidos, 2500);
-      window.addEventListener('pedidos_online_atualizados', carregarPedidos);
-      window.addEventListener('storage', carregarPedidos);
+
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      const handleSync = () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => carregarPedidos(), 250);
+      };
+
+      const interval = setInterval(() => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          carregarPedidos();
+        }
+      }, 15000);
+
+      let realtimeChannel: any = null;
+      if (isSupabaseConfigured && supabase) {
+        try {
+          realtimeChannel = supabase
+            .channel('modal-online-caixa-sync')
+            .on(
+              'postgres_changes',
+              { event: '*', schema: 'public', table: 'pedidos_cozinha', filter: 'mesa_numero=eq.99' },
+              handleSync
+            )
+            .subscribe();
+        } catch {
+          // fallback no polling suave
+        }
+      }
+
+      window.addEventListener('pedidos_online_atualizados', handleSync);
+      window.addEventListener('storage', handleSync);
 
       return () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
         clearInterval(interval);
-        window.removeEventListener('pedidos_online_atualizados', carregarPedidos);
-        window.removeEventListener('storage', carregarPedidos);
+        if (realtimeChannel && supabase) {
+          try {
+            supabase.removeChannel(realtimeChannel);
+          } catch {
+            // noop
+          }
+        }
+        window.removeEventListener('pedidos_online_atualizados', handleSync);
+        window.removeEventListener('storage', handleSync);
       };
     }
   }, [isOpen]);

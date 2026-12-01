@@ -179,12 +179,17 @@ export const ComandaOnlinePage: React.FC<ComandaOnlinePageProps> = ({
     }
 
     setCarrinho(prev => {
-      const idx = prev.findIndex(i => i.produto_id === produto.id && (i.observacao || '') === (observacao || ''));
+      const idx = prev.findIndex(i => i.produto_id === produto.id && (i.observacao || '') === (observacao || '') && !i.peso_gramas);
       if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx].quantidade += 1;
-        copy[idx].subtotal = Number((copy[idx].quantidade * copy[idx].preco_unitario).toFixed(2));
-        return copy;
+        return prev.map((item, i) => {
+          if (i !== idx) return item;
+          const novaQtd = item.quantidade + 1;
+          return {
+            ...item,
+            quantidade: novaQtd,
+            subtotal: Number((novaQtd * item.preco_unitario).toFixed(2))
+          };
+        });
       }
       const novoItem: ItemPedidoCozinha = {
         id_temp: `item-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
@@ -233,22 +238,32 @@ export const ComandaOnlinePage: React.FC<ComandaOnlinePageProps> = ({
     setCarrinho(prev => {
       const idx = prev.findIndex(i => i.produto_id === produtoId && (i.observacao || '') === (observacao || ''));
       if (idx >= 0) {
-        const copy = [...prev];
-        if (copy[idx].quantidade > 1) {
-          copy[idx].quantidade -= 1;
-          copy[idx].subtotal = Number((copy[idx].quantidade * copy[idx].preco_unitario).toFixed(2));
-          return copy;
+        const alvo = prev[idx];
+        if (alvo.quantidade > 1) {
+          const novaQtd = alvo.quantidade - 1;
+          return prev.map((item, i) =>
+            i === idx
+              ? {
+                  ...item,
+                  quantidade: novaQtd,
+                  subtotal: Number((novaQtd * item.preco_unitario).toFixed(2))
+                }
+              : item
+          );
         } else {
-          return copy.filter((_, i) => i !== idx);
+          return prev.filter((_, i) => i !== idx);
         }
       }
       return prev;
     });
   };
 
+  const finalizandoRef = useRef(false);
+
   // Finalizar e salvar o pedido
   const handleFinalizarPedido = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isFinalizando || finalizandoRef.current) return;
     setErroCheckout(null);
 
     if (carrinho.length === 0) {
@@ -269,6 +284,7 @@ export const ComandaOnlinePage: React.FC<ComandaOnlinePageProps> = ({
       }
     }
 
+    finalizandoRef.current = true;
     setIsFinalizando(true);
     try {
       const novoPedido = await savePedidoOnline({
@@ -284,7 +300,7 @@ export const ComandaOnlinePage: React.FC<ComandaOnlinePageProps> = ({
         } : undefined,
         formaPagamento,
         trocoPara: formaPagamento === 'dinheiro' && trocoPara.trim() ? trocoPara.trim() : undefined,
-        itens: carrinho,
+        itens: carrinho.map(i => ({ ...i })),
         observacoes: observacoesGerais.trim() || undefined
       });
 
@@ -294,6 +310,7 @@ export const ComandaOnlinePage: React.FC<ComandaOnlinePageProps> = ({
       console.error('Erro ao salvar pedido online:', err);
       setErroCheckout(err?.message || 'Erro ao processar pedido. Tente novamente.');
     } finally {
+      finalizandoRef.current = false;
       setIsFinalizando(false);
     }
   };

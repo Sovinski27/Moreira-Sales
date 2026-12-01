@@ -3,7 +3,8 @@ import { useLoyalty } from '../context/LoyaltyContext';
 import { Cliente, Compra, Produto, Categoria, ItemCarrinho, MesaAberta, NotaFiscal, ConfiguracaoFiscal, PedidoOnline } from '../types';
 import { cleanPhone, formatPhoneDisplay } from '../services/whatsapp';
 import { buscarClientePorTelefone } from '../services/clientSearch';
-import { fetchProdutos, fetchCategorias, fetchMesasAbertas, saveMesaAberta, deleteMesaAberta, liberarMesaTotal, fetchPedidosCozinha, updatePedidoCozinhaStatus, fetchPedidosOnline, INITIAL_CONFIG_FISCAL, getLocal, STORAGE_KEYS } from '../services/db';
+import { fetchProdutos, fetchCategorias, fetchMesasAbertas, saveMesaAberta, deleteMesaAberta, liberarMesaTotal, fetchPedidosOnline, updateStatusPedidoOnline, INITIAL_CONFIG_FISCAL, getLocal, STORAGE_KEYS } from '../services/db';
+import { isSupabaseConfigured, supabase } from '../services/supabase';
 import { AwardModal } from '../components/AwardModal';
 import { ClienteProfileModal } from '../components/ClienteProfileModal';
 import { AlertModal } from '../components/AlertModal';
@@ -73,6 +74,7 @@ export const CaixaPage: React.FC = () => {
   const [mesaComandaModal, setMesaComandaModal] = useState<MesaAberta | null>(null);
   const [mesaParaLiberarConfirm, setMesaParaLiberarConfirm] = useState<MesaAberta | null>(null);
   const [modalQrCodeAberto, setModalQrCodeAberto] = useState(false);
+  const [pedidoOnlineEmCobrancaId, setPedidoOnlineEmCobrancaId] = useState<string | null>(null);
 
   // Estados de Busca, Filtro e Abertura Rápida de Comandas
   const [buscaComanda, setBuscaComanda] = useState('');
@@ -238,40 +240,82 @@ export const CaixaPage: React.FC = () => {
     };
     carregarPedidosOnline();
 
-    const interval = setInterval(() => {
-      carregarMesas();
-      carregarPedidosOnline();
-    }, 2000);
+    let debounceMesas: ReturnType<typeof setTimeout> | null = null;
+    const handleMesasSync = () => {
+      if (debounceMesas) clearTimeout(debounceMesas);
+      debounceMesas = setTimeout(() => {
+        carregarMesas();
+        carregarPedidosOnline();
+      }, 200);
+    };
 
-    window.addEventListener('mesas_atualizadas', carregarMesas);
-    window.addEventListener('novo_pedido_cozinha', carregarMesas);
-    window.addEventListener('pedidos_cozinha_atualizados', carregarMesas);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        carregarMesas();
+        carregarPedidosOnline();
+      }
+    };
+
+    // Fallback periódico suave (15s) apenas com aba visível — Supabase Realtime atualiza instantaneamente
+    const interval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        carregarMesas();
+        carregarPedidosOnline();
+      }
+    }, 15000);
+
+    let realtimeChannel: any = null;
+    if (isSupabaseConfigured && supabase) {
+      try {
+        realtimeChannel = supabase
+          .channel('caixa-mesas-sync')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'mesas_abertas' }, handleMesasSync)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'pedidos_cozinha' }, handleMesasSync)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'produtos' }, carregarCatalogo)
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'categorias' }, carregarCatalogo)
+          .subscribe();
+      } catch {
+        // fallback no polling suave
+      }
+    }
+
+    window.addEventListener('mesas_atualizadas', handleMesasSync);
+    window.addEventListener('novo_pedido_cozinha', handleMesasSync);
+    window.addEventListener('pedidos_cozinha_atualizados', handleMesasSync);
     window.addEventListener('catalogo_atualizado', carregarCatalogo);
     window.addEventListener('produtos_atualizados', carregarCatalogo);
     window.addEventListener('categorias_atualizadas', carregarCatalogo);
     window.addEventListener('config_fiscal_atualizada', carregarFiscal);
     window.addEventListener('pedidos_online_atualizados', carregarPedidosOnline);
     window.addEventListener('novo_pedido_online', carregarPedidosOnline);
-    window.addEventListener('storage', carregarMesas);
+    window.addEventListener('storage', handleMesasSync);
     window.addEventListener('storage', carregarCatalogo);
     window.addEventListener('storage', carregarFiscal);
-    window.addEventListener('storage', carregarPedidosOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
+      if (debounceMesas) clearTimeout(debounceMesas);
       clearInterval(interval);
-      window.removeEventListener('mesas_atualizadas', carregarMesas);
-      window.removeEventListener('novo_pedido_cozinha', carregarMesas);
-      window.removeEventListener('pedidos_cozinha_atualizados', carregarMesas);
+      if (realtimeChannel && supabase) {
+        try {
+          supabase.removeChannel(realtimeChannel);
+        } catch {
+          // noop
+        }
+      }
+      window.removeEventListener('mesas_atualizadas', handleMesasSync);
+      window.removeEventListener('novo_pedido_cozinha', handleMesasSync);
+      window.removeEventListener('pedidos_cozinha_atualizados', handleMesasSync);
       window.removeEventListener('catalogo_atualizado', carregarCatalogo);
       window.removeEventListener('produtos_atualizados', carregarCatalogo);
       window.removeEventListener('categorias_atualizadas', carregarCatalogo);
       window.removeEventListener('config_fiscal_atualizada', carregarFiscal);
       window.removeEventListener('pedidos_online_atualizados', carregarPedidosOnline);
       window.removeEventListener('novo_pedido_online', carregarPedidosOnline);
-      window.removeEventListener('storage', carregarMesas);
+      window.removeEventListener('storage', handleMesasSync);
       window.removeEventListener('storage', carregarCatalogo);
       window.removeEventListener('storage', carregarFiscal);
-      window.removeEventListener('storage', carregarPedidosOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [carregarCatalogo]);
 
@@ -332,6 +376,7 @@ export const CaixaPage: React.FC = () => {
     setDataNascNovoCliente('');
     setNotasNovoCliente('');
     setCarrinho([]);
+    setPedidoOnlineEmCobrancaId(null);
     phoneInputRef.current?.focus();
     setTimeout(() => {
       phoneInputRef.current?.focus();
@@ -339,18 +384,53 @@ export const CaixaPage: React.FC = () => {
   }, []);
 
   const isProcessandoRef = useRef(false);
+  const carrinhoLengthRef = useRef(0);
+  const algumModalAbertoRef = useRef(false);
   const handleConfirmarCompraRef = useRef<(e?: React.FormEvent, forceAnonimo?: boolean) => Promise<boolean>>(async () => false);
+
+  useEffect(() => {
+    carrinhoLengthRef.current = carrinho.length;
+  }, [carrinho.length]);
+
+  useEffect(() => {
+    algumModalAbertoRef.current = Boolean(
+      modalNfe.aberto ||
+      mesaComandaModal ||
+      modalPesoCaixa.isOpen ||
+      modalNovaComandaCaixa ||
+      modalOnlineCaixaAberto ||
+      perfilAberto ||
+      modalQrCodeAberto ||
+      alertConfig.isOpen ||
+      mesaParaLiberarConfirm
+    );
+  }, [
+    modalNfe.aberto,
+    mesaComandaModal,
+    modalPesoCaixa.isOpen,
+    modalNovaComandaCaixa,
+    modalOnlineCaixaAberto,
+    perfilAberto,
+    modalQrCodeAberto,
+    alertConfig.isOpen,
+    mesaParaLiberarConfirm
+  ]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (algumModalAbertoRef.current) return;
         e.preventDefault();
         setModalPremio({ aberto: false, cliente: null, comprasMes: 0 });
         resetarFormulario();
       } else if (e.key === 'F2') {
-        e.preventDefault();
-        if (!isProcessandoRef.current) {
-          handleConfirmarCompraRef.current(undefined, true);
+        // Só dispara Venda Rápida se houver itens no carrinho; impede que App.tsx troque para aba Admin simultaneamente
+        if (carrinhoLengthRef.current > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!isProcessandoRef.current) {
+            handleConfirmarCompraRef.current(undefined, true);
+          }
         }
       }
     };
@@ -503,17 +583,28 @@ export const CaixaPage: React.FC = () => {
       setEmitirNfeCheck(false);
       setCpfNaNota('');
 
+      // Se estava cobrando um Pedido Online puxado para o balcão, marcar como pago e atualizar lista/mesa 99
+      if (pedidoOnlineEmCobrancaId) {
+        try {
+          await updateStatusPedidoOnline(pedidoOnlineEmCobrancaId, 'pago');
+          const atualizados = await fetchPedidosOnline();
+          setPedidosOnline(atualizados);
+          const aindaAtivos = atualizados.filter(p => p.status !== 'entregue' && p.status !== 'pago' && p.status !== 'cancelado');
+          if (aindaAtivos.length === 0) {
+            await liberarMesaTotal('mesa-online-99', 99);
+            setMesasAbertas(prev => prev.filter(m => m.mesa_numero !== 99));
+          }
+        } catch (errOn) {
+          console.warn('Erro ao finalizar status do pedido online:', errOn);
+        }
+      }
+
       // REGRA DO USUÁRIO: Ao fechar pagamento da mesa, ela é liberada (sinal verde) e os pedidos da cozinha são concluídos
       if (mesaSelecionada) {
         try {
+          // liberarMesaTotal já conclui todos os pedidos ativos da cozinha dessa mesa no localStorage e Supabase
           await liberarMesaTotal(mesaSelecionada.id, mesaSelecionada.mesa_numero);
           setMesasAbertas(prev => prev.filter(m => m.id !== mesaSelecionada.id && m.mesa_numero !== mesaSelecionada.mesa_numero));
-          
-          const peds = await fetchPedidosCozinha();
-          const daMesa = peds.filter(p => p.mesa_numero === mesaSelecionada.mesa_numero && p.status !== 'entregue' && p.status !== 'cancelado');
-          for (const ped of daMesa) {
-            await updatePedidoCozinhaStatus(ped.id, 'entregue');
-          }
         } catch (errMesa) {
           console.warn('Erro ao liberar mesa no pagamento:', errMesa);
         }
@@ -679,8 +770,9 @@ export const CaixaPage: React.FC = () => {
   };
 
   const handleSalvarMesa = async () => {
-    if (!mesaSelecionada) return;
+    if (!mesaSelecionada || isProcessando || isProcessandoRef.current) return;
     try {
+      isProcessandoRef.current = true;
       setIsProcessando(true);
       
       if (carrinho.length === 0) {
@@ -709,6 +801,7 @@ export const CaixaPage: React.FC = () => {
     } catch (err) {
       setAlertConfig({ isOpen: true, message: 'Erro ao salvar a mesa.' });
     } finally {
+      isProcessandoRef.current = false;
       setIsProcessando(false);
     }
   };
@@ -841,8 +934,9 @@ export const CaixaPage: React.FC = () => {
   };
 
   const cobrarComandaDireto = async (mesa: MesaAberta, forma: 'dinheiro' | 'pix' | 'cartao_debito' | 'cartao_credito') => {
-    if (isProcessando) return;
+    if (isProcessando || isProcessandoRef.current) return;
     try {
+      isProcessandoRef.current = true;
       setIsProcessando(true);
       const mesaMaisAtual = mesasAbertas.find(m => m.mesa_numero === mesa.mesa_numero) || mesa;
       const itensNormalizados = normalizarItensMesa(mesaMaisAtual, produtos);
@@ -929,14 +1023,9 @@ export const CaixaPage: React.FC = () => {
       }
       setEmitirNfeComandaDireta(false);
 
+      // liberarMesaTotal já conclui todos os pedidos ativos da cozinha dessa mesa
       await liberarMesaTotal(mesaMaisAtual.id, mesaMaisAtual.mesa_numero);
       setMesasAbertas(prev => prev.filter(m => m.id !== mesaMaisAtual.id && m.mesa_numero !== mesaMaisAtual.mesa_numero));
-
-      const peds = await fetchPedidosCozinha();
-      const daMesa = peds.filter(p => p.mesa_numero === mesaMaisAtual.mesa_numero && p.status !== 'entregue' && p.status !== 'cancelado');
-      for (const ped of daMesa) {
-        await updatePedidoCozinhaStatus(ped.id, 'entregue');
-      }
 
       setMesaComandaModal(null);
       setMesaSelecionada(null);
@@ -947,6 +1036,7 @@ export const CaixaPage: React.FC = () => {
       console.error('Erro ao cobrar comanda direto:', err);
       setAlertConfig({ isOpen: true, title: 'Erro', message: 'Houve uma falha ao receber o pagamento da mesa.' });
     } finally {
+      isProcessandoRef.current = false;
       setIsProcessando(false);
     }
   };
@@ -1029,6 +1119,7 @@ export const CaixaPage: React.FC = () => {
     });
 
     setMesaSelecionada(null);
+    setPedidoOnlineEmCobrancaId(pedido.id);
     setCarrinho(itensCarrinho);
 
     const foneRaw = pedido.cliente_telefone || pedido.cliente_whatsapp || '';
